@@ -1,0 +1,86 @@
+name: Refresh Inventory + Push to Cloudflare KV
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch: {}
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          sudo apt-get update
+          sudo apt-get install -y jq
+
+      - name: Pull Algolia (raw)
+        env:
+          ALGOLIA_APP_ID: ${{ secrets.ALGOLIA_APP_ID }}
+          ALGOLIA_SEARCH_KEY: ${{ secrets.ALGOLIA_SEARCH_KEY }}
+          ALG_INDEX_CHEVY: ${{ secrets.ALG_INDEX_CHEVY }}
+          ALG_INDEX_FORD: ${{ secrets.ALG_INDEX_FORD }}
+          ALG_INDEX_HYUNDAI: ${{ secrets.ALG_INDEX_HYUNDAI }}
+        run: |
+          mkdir -p data_raw
+          python scripts/pull_algolia.py --outdir data_raw
+
+      - name: Build microsite v1 feed (mixed-only)
+        run: |
+          mkdir -p out
+          python scripts/build_microsite_v1.py --rawdir data_raw --outdir out
+
+      - name: Push to Cloudflare KV (PROD)
+        env:
+          CF_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          KV_ID: ${{ secrets.CF_KV_NAMESPACE_ID_PROD }}
+        run: |
+          set -euo pipefail
+
+          JSON_FILE=out/microsite_inventory_v1.json
+          NDJSON_FILE=out/microsite_inventory_v1.ndjson
+
+          ETAG="W/\"$(sha1sum "$JSON_FILE" | awk '{print $1}')\""
+          UPDATED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          kv_put () {
+            local key="$1"; local file="$2"; local content_type="$3"
+            curl -sS -X PUT \
+              "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/storage/kv/namespaces/$KV_ID/values/$key" \
+              -H "Authorization: Bearer $CF_API_TOKEN" \
+              -H "Content-Type: $content_type" \
+              --data-binary "@$file" \
+              | jq -e '.success == true' > /dev/null
+          }
+
+          echo "Pushing inventory payloads to KV namespace $KV_ID"
+          kv_put "inv:v1:json" "$JSON_FILE" "application/json"
+          kv_put "inv:v1:ndjson" "$NDJSON_FILE" "application/x-ndjson"
+
+          curl -sS -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/storage/kv/namespaces/$KV_ID/values/inv:v1:etag" \
+            -H "Authorization: Bearer $CF_API_TOKEN" \
+            -H "Content-Type: text/plain" \
+            --data "$ETAG" \
+            | jq -e '.success == true' > /dev/null
+
+          curl -sS -X PUT \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/storage/kv/namespaces/$KV_ID/values/inv:v1:updated_at" \
+            -H "Authorization: Bearer $CF_API_TOKEN" \
+            -H "Content-Type: text/plain" \
+            --data "$UPDATED_AT" \
+            | jq -e '.success == true' > /dev/null
+
+          echo "Done. etag=$ETAG updated_at=$UPDATED_AT"
